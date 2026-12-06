@@ -4,8 +4,11 @@ Secret Santa LINE bot
 Group commands (type these in the LINE group):
   join            - join the draw
   leave           - leave the draw (before drawing)
+  add @A @B       - (organizer) add people by @mentioning them
+  remove @A       - (organizer) remove people by @mentioning them
   list            - show joined members with numbers
-  pair 1 3        - members 1 and 3 have a relationship -> they never get each other
+  pair 1 3, 2 5   - 1&3 and 2&5 never get each other (commas or new lines)
+  pair 1 2 4      - everyone in the group (1, 2, 4) never gets each other
   unpair 1 3      - remove that relationship
   pairs           - show all relationships
   organizer       - first person to type this becomes the organizer
@@ -21,6 +24,8 @@ Private chat with the bot:
 import json
 import os
 import random
+import re
+from itertools import combinations
 import threading
 
 from flask import Flask, abort, request
@@ -49,9 +54,12 @@ HELP_TEXT = (
     "🎁 Secret Santa bot\n"
     "join – join the draw\n"
     "leave – leave the draw\n"
+    "add @name @name – organizer adds people\n"
+    "remove @name – organizer removes people\n"
     "list – show members\n"
-    "pair 1 3 – 1 and 3 won't get each other\n"
-    "unpair 1 3 – remove that rule\n"
+    "pair 1 3, 2 5 – 1&3 and 2&5 won't get each other\n"
+    "pair 1 2 4 – 1, 2 and 4 won't get each other (family)\n"
+    "unpair 1 3 – remove a rule (same format)\n"
     "pairs – show rules\n"
     "organizer – become the organizer (first person only)\n"
     "organizer 3 – hand organizer role to member 3\n"
@@ -136,17 +144,32 @@ def member_name(group, uid):
     return "?"
 
 
-def parse_two_numbers(parts, group):
-    try:
-        a, b = int(parts[1]), int(parts[2])
-    except (IndexError, ValueError):
-        return None, "Usage: pair 1 3 (numbers from 'list')"
+def parse_pairs(text, group):
+    """
+    Parse the text after 'pair'/'unpair' into a list of (id_a, id_b) pairs.
+    Groups are separated by commas or new lines. Every person in one group is
+    paired with everyone else in that group, so:
+      "1 3"          -> 1&3
+      "1 3, 2 5"     -> 1&3, 2&5
+      "1 2 4"        -> 1&2, 1&4, 2&4   (e.g. a family of three)
+    """
     n = len(group["members"])
-    if not (1 <= a <= n and 1 <= b <= n):
-        return None, f"Numbers must be between 1 and {n}. Type 'list' to see them."
-    if a == b:
-        return None, "Pick two different people."
-    return (group["members"][a - 1]["id"], group["members"][b - 1]["id"]), None
+    chunks = [c for c in re.split(r"[,\n;/]+", text) if c.strip()]
+    if not chunks:
+        return None, "Usage: pair 1 3, 2 5 (numbers from 'list')"
+    pairs = []
+    for chunk in chunks:
+        nums = [int(x) for x in re.findall(r"\d+", chunk)]
+        if len(nums) < 2:
+            return None, f"'{chunk.strip()}' needs at least 2 numbers."
+        bad = [x for x in nums if not 1 <= x <= n]
+        if bad:
+            return None, f"Numbers must be between 1 and {n}. Type 'list' to see them."
+        if len(set(nums)) < len(nums):
+            return None, f"'{chunk.strip()}' has the same number twice."
+        for a, b in combinations(nums, 2):
+            pairs.append((group["members"][a - 1]["id"], group["members"][b - 1]["id"]))
+    return pairs, None
 
 
 # ---------------- webhook ----------------
@@ -261,6 +284,60 @@ def on_message(event):
                 reply(api, event, f"✅ {name} joined ({len(group['members'])} people).\n"
                                   "Make sure you've added this bot as a friend!")
 
+            elif cmd in ("add", "remove"):
+                # Organizer adds/removes people by @mentioning them: add @Ann @Bob
+                if organizer is None:
+                    return reply(api, event, "Nobody is the organizer yet. "
+                                             "The organizer should type 'organizer' first.")
+                if not is_organizer:
+                    return reply(api, event, f"Only the organizer ({group.get('organizer_name', '?')}) "
+                                             f"can {cmd} people.")
+                if drawn:
+                    return reply(api, event, "The draw is done. Type 'reset' first.")
+                mention = getattr(event.message, "mention", None)
+                mentionees = [m for m in (mention.mentionees if mention else [])
+                              if getattr(m, "type", "") == "user" and not getattr(m, "is_self", False)]
+                if not mentionees:
+                    return reply(api, event, f"Usage: {cmd} @name @name … "
+                                             "(tap @ and pick people from the group)")
+                done, skipped, failed = [], [], []
+                for m in mentionees:
+                    tag = event.message.text[m.index:m.index + m.length].lstrip("@")
+                    uid = m.user_id
+                    if not uid:
+                        failed.append(tag)
+                        continue
+                    exists = any(x["id"] == uid for x in group["members"])
+                    if cmd == "add":
+                        if exists:
+                            skipped.append(tag)
+                            continue
+                        try:
+                            name = api.get_group_member_profile(group_id, uid).display_name
+                        except Exception:
+                            name = tag
+                        group["members"].append({"id": uid, "name": name})
+                        done.append(name)
+                    else:
+                        if not exists:
+                            skipped.append(tag)
+                            continue
+                        group["members"] = [x for x in group["members"] if x["id"] != uid]
+                        group["blocks"] = [b for b in group["blocks"] if uid not in b]
+                        done.append(tag)
+                save_data(data)
+                lines = []
+                if done:
+                    lines.append(("✅ Added: " if cmd == "add" else "👋 Removed: ") + ", ".join(done))
+                if skipped:
+                    lines.append(("Already in: " if cmd == "add" else "Not in the draw: ") + ", ".join(skipped))
+                if failed:
+                    lines.append("⚠️ Couldn't " + cmd + ": " + ", ".join(failed) +
+                                 "\nThey need to add this bot as a friend first, "
+                                 "or they can type 'join' themselves.")
+                lines.append(f"👥 {len(group['members'])} people in the draw. Type 'list' to see numbers.")
+                reply(api, event, "\n\n".join(lines))
+
             elif cmd == "leave":
                 if drawn:
                     return reply(api, event, "The draw is done. Type 'reset' first.")
@@ -280,23 +357,35 @@ def on_message(event):
             elif cmd in ("pair", "unpair"):
                 if drawn:
                     return reply(api, event, "The draw is done. Type 'reset' first.")
-                ids, err = parse_two_numbers(parts, group)
+                pairs, err = parse_pairs(text[len(cmd):], group)
                 if err:
                     return reply(api, event, err)
-                a, b = ids
-                exists = [x for x in group["blocks"] if set(x) == {a, b}]
-                na, nb = member_name(group, a), member_name(group, b)
+                done, skipped = [], []
+                for a, b in pairs:
+                    label = f"{member_name(group, a)} & {member_name(group, b)}"
+                    exists = any(set(x) == {a, b} for x in group["blocks"])
+                    if cmd == "pair":
+                        if exists:
+                            skipped.append(label)
+                        else:
+                            group["blocks"].append([a, b])
+                            done.append(label)
+                    else:
+                        if exists:
+                            group["blocks"] = [x for x in group["blocks"] if set(x) != {a, b}]
+                            done.append(label)
+                        else:
+                            skipped.append(label)
+                save_data(data)
                 if cmd == "pair":
-                    if exists:
-                        return reply(api, event, f"{na} & {nb} are already paired.")
-                    group["blocks"].append([a, b])
-                    save_data(data)
-                    reply(api, event, f"💞 {na} & {nb} won't get each other.")
+                    msg = ("💞 Won't get each other:\n" + "\n".join(f"• {d}" for d in done)) if done else ""
+                    if skipped:
+                        msg += ("\n\n" if msg else "") + "Already paired: " + ", ".join(skipped)
                 else:
-                    group["blocks"] = [x for x in group["blocks"] if set(x) != {a, b}]
-                    save_data(data)
-                    reply(api, event, f"Removed the rule for {na} & {nb}." if exists
-                          else "That rule didn't exist.")
+                    msg = ("Removed:\n" + "\n".join(f"• {d}" for d in done)) if done else ""
+                    if skipped:
+                        msg += ("\n\n" if msg else "") + "No rule existed for: " + ", ".join(skipped)
+                reply(api, event, msg)
 
             elif cmd == "pairs":
                 if not group["blocks"]:
